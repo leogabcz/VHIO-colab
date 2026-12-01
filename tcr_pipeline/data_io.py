@@ -21,27 +21,46 @@ import os
 import numpy as np
 from pathlib import Path
 
-ROOTS = {
-    "donors":   Path("../data/donors_clono/"),
-    "patients": Path("../data/patients_clono/"),    # adjust if different
-}
-# each root contains: counts/<subject>.csv, sequences/<subject>_sequences.csv,
-#                     sample_sizes.csv, subjects.txt
+# Layout: data/<dataset>/<group>_clono/   e.g. data/SEQTR/donors_clono, data/Adaptive/patients_clono
+# (anchored to the repo, so it works from any working directory)
+# each group folder contains: counts/<subject>.csv, sequences/<subject>_sequences.csv,
+#                             sample_sizes.csv, subjects.txt
+DATA_ROOT = Path(__file__).resolve().parents[1] / "data"
+DEFAULT_DATASET = "SEQTR"
+
+
+def list_datasets():
+    """Dataset folders under data/."""
+    return sorted(p.name for p in DATA_ROOT.iterdir() if p.is_dir())
+
+
+def dataset_root(dataset=DEFAULT_DATASET) -> Path:
+    """data/<dataset>/ (also holds that dataset's other files, e.g. *_processed)."""
+    root = DATA_ROOT / dataset
+    if not root.is_dir():
+        raise FileNotFoundError(f"{root} not found (datasets available: {list_datasets()})")
+    return root
+
+
+def group_root(group, dataset=DEFAULT_DATASET) -> Path:
+    """data/<dataset>/<group>_clono/ ; group is e.g. 'donors' or 'patients'."""
+    root = dataset_root(dataset) / f"{group}_clono"
+    if not root.is_dir():
+        groups = sorted(p.name[:-len("_clono")] for p in dataset_root(dataset).glob("*_clono") if p.is_dir())
+        raise FileNotFoundError(f"{root} not found (groups in {dataset}: {groups})")
+    return root
+
+_root = group_root
 
 _COUNT_DTYPES = {"day": "int16", "clono": "int32", "count": "int32"}
 
-def _sample_sizes(group):
-    return pd.read_csv(_root(group) / "sample_sizes.csv",
+def _sample_sizes(group, dataset=DEFAULT_DATASET):
+    return pd.read_csv(_root(group, dataset) / "sample_sizes.csv",
                        dtype={"patient": str, "day": "int16", "D_t": "int64"})
 
-def _root(group) -> Path:
-    if group not in ROOTS:
-        raise KeyError(f"unknown group {group!r}; use one of {list(ROOTS)}")
-    return ROOTS[group]
-
-def write_subject_list(group):
+def write_subject_list(group, dataset=DEFAULT_DATASET):
     """Write subjects.txt (one name per line) from the files in counts/. Only creates/overwrites that file."""
-    root = _root(group)
+    root = _root(group, dataset)
     names = sorted(p.stem for p in (root / "counts").glob("*.csv"))
     if not names:
         raise FileNotFoundError(f"no count files in {root / 'counts'}")
@@ -49,12 +68,12 @@ def write_subject_list(group):
     return names
 
 
-def list_subjects(group: str):
+def list_subjects(group: str, dataset: str = DEFAULT_DATASET):
     """Read the names from subjects.txt; checks that every listed subject has a counts file."""
-    root = _root(group)
+    root = _root(group, dataset)
     txt = root / "subjects.txt"
     if not txt.exists():
-        raise FileNotFoundError(f"{txt} not found; run write_subject_list({group!r}) first")
+        raise FileNotFoundError(f"{txt} not found; run write_subject_list({group!r}, {dataset!r}) first")
     names = [l.strip() for l in txt.read_text().splitlines() if l.strip()]
     missing = [n for n in names if not (root / "counts" / f"{n}.csv").exists()]
     if missing:
@@ -68,7 +87,8 @@ def load_subject(group: str, subject: str,
                  with_freq: bool = False,
                  R_labels: bool = False,
                  add_patient: bool = True,
-                 add_group: bool = False) -> pd.DataFrame:
+                 add_group: bool = False,
+                 dataset: str = DEFAULT_DATASET) -> pd.DataFrame:
     """
     One donor or patient, long format: [group], [patient], day, clono, count [, D_t] [, freq].
 
@@ -79,11 +99,12 @@ def load_subject(group: str, subject: str,
     R_labels     make `clono` the string 'clono_<id>' (heavier; one subject at a time)
     add_patient  add a `patient` column (the subject name)
     add_group    add a `group` column ('donors' / 'patients')
+    dataset      folder under data/ ('SEQTR', 'Adaptive', ...)
     """
-    root = _root(group)
+    root = _root(group, dataset)
     path = root / "counts" / f"{subject}.csv"
     if not path.exists():
-        raise FileNotFoundError(f"{path} (available: {list_subjects(group)})")
+        raise FileNotFoundError(f"{path} (available: {list_subjects(group, dataset)})")
 
     d = pd.read_csv(path, dtype=_COUNT_DTYPES)
     if days is not None:
@@ -93,7 +114,7 @@ def load_subject(group: str, subject: str,
     d = d.reset_index(drop=True)
 
     if with_D_t or with_freq:
-        s = _sample_sizes(group)
+        s = _sample_sizes(group, dataset)
         s = s[s["patient"] == subject].drop(columns="patient")
         d = d.merge(s, on="day", how="left", validate="many_to_one")
         if d["D_t"].isna().any():
@@ -119,22 +140,24 @@ def load_group(group,
                with_D_t=True,
                with_freq=True,
                add_group=False,
-               compact=True):
+               compact=True,
+               dataset=DEFAULT_DATASET):
     """
     All subjects of a group ('donors' or 'patients') in one long DataFrame.
 
     subjects   list of names to load (None = every name in subjects.txt)
     compact    store D_t as int32 and freq as float32 (halves the memory of those two columns)
+    dataset    folder under data/ ('SEQTR', 'Adaptive', ...)
     Other arguments are passed to load_subject.
 
     Note: `clono` ids are local to each subject. Always index on (patient, clono) together.
     """
-    names = list_subjects(group) if subjects is None else list(subjects)
+    names = list_subjects(group, dataset) if subjects is None else list(subjects)
     parts = []
     for s in names:
         parts.append(load_subject(group, s, min_count=min_count, days=days,
                                   with_D_t=with_D_t, with_freq=with_freq,
-                                  add_patient=True, add_group=add_group))
+                                  add_patient=True, add_group=add_group, dataset=dataset))
     d = pd.concat(parts, ignore_index=True)
 
     # concatenating categoricals with different categories turns them into object columns
@@ -148,9 +171,9 @@ def load_group(group,
             d["freq"] = d["freq"].astype("float32")
     return d
 
-def load_sequences(group: str, subject: str, ids=None) -> pd.DataFrame:
+def load_sequences(group: str, subject: str, ids=None, dataset: str = DEFAULT_DATASET) -> pd.DataFrame:
     """clono -> CDR3_sequence, TRBV, TRBJ for one subject (confidential; load only when needed)."""
-    m = pd.read_csv(_root(group) / "sequences" / f"{subject}_sequences.csv", dtype={"clono": "int32"})
+    m = pd.read_csv(_root(group, dataset) / "sequences" / f"{subject}_sequences.csv", dtype={"clono": "int32"})
     return m if ids is None else m[m["clono"].isin(list(ids))]
 
 def sample_qc(df, count_col='count', min_fails_to_drop=2):
