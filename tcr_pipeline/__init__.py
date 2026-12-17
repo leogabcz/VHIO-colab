@@ -1,18 +1,15 @@
 """
 tcr_pipeline
 ============
-Modular Python pipeline for TCR repertoire dynamics analysis.
+Data layer of the TCR trajectory pipeline: loading, handling and sample QC.
+The NB noise model and trajectory tests are being rebuilt; until then they live in the notebooks.
 
 Modules
 -------
-data_io         : load and convert between data formats
-normalization   : library-size correction, CLR normalization and TMM normalization
-clustering      : cluster non-neutral clonotype trajectories
+data_io        : dataset/group/subject layout, loaders (long format: patient, day, clono, count, D_t, freq),
+                 per-sample QC (sample_qc, drop_failed_samples)
+normalization  : per-sample size factors (median of ratios) and the depth offset lib = D_t * size_factor
+utils          : missing-timepoint summaries, grid completion, count_matrix (model input), label helper
 """
 
-from tcr_pipeline import data_io, nb_glm, nb_glm_quadratic, normalization, visualization, noise_model, statistics, utils, nb_glm_legacy
-
-try:  # needs rpy2 + R + edgeR; only used for cross-checking against real edgeR
-    from tcr_pipeline import edgeR_wrapper
-except ImportError:
-    edgeR_wrapper = None
+from tcr_pipeline import data_io, normalization, utils, model

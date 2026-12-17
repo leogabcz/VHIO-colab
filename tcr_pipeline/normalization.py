@@ -1,153 +1,91 @@
 """
 normalization.py
 
-Normalization functions for TCR count data.
+Per-sample depth offsets for count models.
 
-Available functions
--------------------
-library_size_normalize 
-clr_normalize          : centered log-ratio normalization 
+    lib_t = D_t * s_t
+
+D_t is the sample's total reads (or templates); s_t is a median-of-ratios size factor computed within each person
+on abundant clones detected in every sample. Donors and patients must use the same call, since the noise
+parameters are only meaningful relative to the offset they were fitted with.
+TMM (tmm_normalize + attach_offset, lib = D_t * tmm_factor) is kept for comparison; on raw tables it is driven by
+rare clones near the detection limit, which is why the size factors are the default.
 """
+
+import warnings
+
+from typing import Optional
 
 import numpy as np
 import pandas as pd
-from typing import Literal, Optional
 
 
-# ---------------------------------------------------------------------------
-# Library-size normalization
-# ---------------------------------------------------------------------------
+def _require(df: pd.DataFrame, cols):
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise KeyError(f"missing required columns: {missing}")
 
-def library_size_normalize(
-    df: pd.DataFrame,
-    output_col: str = "norm_count",
-) -> pd.DataFrame:
+
+def size_factors(df: pd.DataFrame,
+                 count_col: str = 'count',
+                 depth_col: str = 'D_t',
+                 min_freq: float = 1e-5) -> pd.DataFrame:
+    """Per-sample size factors (median of ratios, as in DESeq2), within each person.
+
+    Reference clones: detected (count >= 1) in EVERY sample of the person, with mean
+    frequency (count / D_t) >= min_freq. For sample t,
+        s_t = exp( median_c [ log F_ct - mean_t' log F_ct' ] ),   F_ct = x_ct / D_t,
+    rescaled to geometric mean 1 within the person. The offset is then D_t * s_t.
+    The median over thousands of abundant shared clones is robust to a minority of
+    clones that really change; rare clones (whose counts depend strongly on depth and
+    capture) are not used.
+
+    Returns one row per (patient, day): D_t, n_ref_clones, size_factor.
     """
-    Normalize counts by library size (total counts per donor x timepoint).
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Canonical long-format DataFrame with columns: donor, day, clonotype, count.
-    scale : float
-        Scaling factor. Default 1.0 give raw fraction.
-        Use 100.0 for percentage, 1e6 for counts-per-million (CPM).
-    output_col : str
-        Name of the new column added to hold normalized values.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of the input with an additional column `output_col`.
-    """
-    result = df.copy()
-    lib_sizes = result.groupby(["patient", "day"])["count"].transform("sum")
-    result[output_col] = result["count"] / lib_sizes 
-    return result
-
-
-# ---------------------------------------------------------------------------
-# CLR normalization
-# ---------------------------------------------------------------------------
-
-def clr_normalize(
-    df: pd.DataFrame,
-    zero_strategy: Literal["pseudocount", "multiplicative"] = "pseudocount",
-    pseudocount: float = 0.5,
-    output_col: str = "clr",
-) -> pd.DataFrame:
-    """
-    Apply Centered Log-Ratio (CLR) normalization to raw counts within each
-    (donor, day) group.
-
-    CLR formula:
-        clr(x_i) = log( x_i / geometric_mean(x) )
-
-    This removes the compositional constraint by expressing each clonotype
-    relative to the geometric mean of the sample, which is robust to a few
-    dominant clonotypes.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Canonical long-format DataFrame with columns: donor, day, clonotype, count.
-    zero_strategy : {'pseudocount', 'multiplicative'}
-        How to handle zero counts before log-transformation.
-
-        'pseudocount'    — add `pseudocount` to all counts before CLR.
-                           Simple but the choice of pseudocount affects rare
-                           clonotypes more than abundant ones.
-
-        'multiplicative' — replace zeros with delta = min_nonzero * 0.65,
-                           then rescale non-zero values to preserve the total
-                           sum (Martín-Fernández et al.). More principled than
-                           a flat pseudocount.
-    pseudocount : float
-        Value added to all counts when zero_strategy == 'pseudocount'.
-        Must be > 0. Ignored when zero_strategy == 'multiplicative'.
-    output_col : str
-        Name of the new column added to hold CLR values.
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of the input with an additional column `output_col`.
-        CLR values are centered around 0 within each (patient, day) group.
-
-    Raises
-    ------
-    ValueError
-        If zero_strategy is not recognized, or pseudocount <= 0.
-    """
-    if zero_strategy not in ("pseudocount", "multiplicative"):
-        raise ValueError(
-            f"zero_strategy must be 'pseudocount' or 'multiplicative', got '{zero_strategy}'."
-        )
-    if zero_strategy == "pseudocount" and pseudocount <= 0:
-        raise ValueError(f"pseudocount must be > 0, got {pseudocount}.")
-
-    result = df.copy()
-    clr_values = np.empty(len(result), dtype=float)
-
-    for (patient, day), group_idx in result.groupby(["patient", "day"]).groups.items():
-        counts = result.loc[group_idx, "count"].values.astype(float)
-
-        if zero_strategy == "pseudocount":
-            adjusted = counts + pseudocount
+    _require(df, ['patient', 'day', 'clono', count_col, depth_col])
+    out = []
+    for p, g in df.groupby('patient', observed=True):
+        days = np.sort(g['day'].unique())
+        D = g.groupby('day', observed=True)[depth_col].first().reindex(days).to_numpy(float)
+        X = (g.pivot_table(index='clono', columns='day', values=count_col, aggfunc='sum',
+                           fill_value=0, observed=True)
+               .reindex(columns=days, fill_value=0).to_numpy(float))
+        F = X / D[None, :]
+        ref = (X >= 1).all(axis=1) & (F.mean(axis=1) >= min_freq)
+        if ref.sum() < 100:
+            warnings.warn(f"{p}: only {int(ref.sum())} reference clones for size factors")
+        if ref.sum() == 0:
+            sf = np.ones(len(days))
         else:
-            adjusted = _multiplicative_zero_replacement(counts)
+            logF = np.log(F[ref])
+            sf = np.exp(np.median(logF - logF.mean(axis=1, keepdims=True), axis=0))
+            sf = sf / np.exp(np.mean(np.log(sf)))
+        out.append(pd.DataFrame({'patient': p, 'day': days, depth_col: D,
+                                 'n_ref_clones': int(ref.sum()), 'size_factor': sf}))
+    return pd.concat(out, ignore_index=True)
 
-        log_adjusted = np.log(adjusted)
-        clr_values[group_idx] = log_adjusted - np.mean(log_adjusted)
 
-    result[output_col] = clr_values
-    return result
+def attach_size_factor_offset(df: pd.DataFrame,
+                              count_col: str = 'count',
+                              depth_col: str = 'D_t',
+                              min_freq: float = 1e-5,
+                              out_col: str = 'lib') -> pd.DataFrame:
+    """Attach the GLM offset lib = D_t * size_factor (see ``size_factors``).
 
-
-def _multiplicative_zero_replacement(counts: np.ndarray) -> np.ndarray:
+    Donors and patients must be built with the same call.
     """
-    Replace zeros using the multiplicative strategy (Martín-Fernández et al.):
-    zeros -> min_nonzero * 0.65, then non-zeros rescaled to preserve the sum.
-    """
-    adjusted = counts.copy()
-    zero_mask = adjusted == 0
-    n_zeros = zero_mask.sum()
+    sf = size_factors(df, count_col=count_col, depth_col=depth_col, min_freq=min_freq)
+    key = ['patient', 'day']
+    d = df.drop(columns=['size_factor'], errors='ignore')
+    d = d.merge(sf[key + ['size_factor']].astype({'patient': df['patient'].dtype}),
+                 on=key, how='left')
+    if d['size_factor'].isna().any():
+        raise ValueError("size factor missing for some samples")
+    d[out_col] = d[depth_col].astype(float) * d['size_factor']
+    return d
 
-    if n_zeros == 0:
-        return adjusted
-    if n_zeros == len(adjusted):
-        return np.ones_like(adjusted, dtype=float)
 
-    delta = adjusted[~zero_mask].min() * 0.65
-    total = adjusted.sum()
-    adjusted[zero_mask] = delta
-
-    nonzero_sum = adjusted[~zero_mask].sum()
-    target = total - n_zeros * delta
-    if target > 0:
-        adjusted[~zero_mask] *= target / nonzero_sum
-
-    return adjusted
+# ---- TMM (kept for comparison with the size factors) ----
 
 def tmm_normalize(
     df: pd.DataFrame,
@@ -186,7 +124,7 @@ def tmm_normalize(
     pd.DataFrame
         Copy of the input with `factor_col` added: the raw per-(patient, day)
         multiplicative correction (centred near 1). Use it as
-        lib = D_t * factor (see nb_glm_v2.attach_offset); never divide counts by it.
+        lib = D_t * factor (see attach_offset); never divide counts by it.
     """
     result = df.copy()
     result[factor_col] = np.nan
@@ -250,4 +188,27 @@ def tmm_normalize(
             result.loc[mask, factor_col] = factor
 
     return result
- 
+
+
+def attach_offset(df: pd.DataFrame,
+                  depth_col: str = 'D_t',
+                  tmm_col: Optional[str] = 'tmm_factor',
+                  out_col: str = 'lib') -> pd.DataFrame:
+    """Attach the GLM library size: lib = D_t * tmm_factor.
+
+    If ``tmm_col`` is None or absent, lib = D_t (with a warning when absent).
+    Donors and patients must be built with the same call, since phi is only
+    meaningful relative to the offset it was fitted with.
+    """
+    _require(df, [depth_col])
+    d = df.copy()
+    if tmm_col is not None and tmm_col in d.columns:
+        d[out_col] = d[depth_col] * d[tmm_col]
+    else:
+        if tmm_col is not None:
+            warnings.warn(f"'{tmm_col}' not found; using {depth_col} alone as the offset.")
+        d[out_col] = d[depth_col].astype(float)
+    bad = ~np.isfinite(d[out_col]) | (d[out_col] <= 0)
+    if bad.any():
+        raise ValueError(f"{int(bad.sum())} rows have non-finite or non-positive {out_col}")
+    return d
